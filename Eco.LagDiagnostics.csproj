@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\MSBuild\WinFormsAware.props" />
+  <PropertyGroup>
+    <TargetFramework>$(EcoServerTargetFramework)$(TargetFrameworkSuffix)</TargetFramework>
+    <Platform>x64</Platform>
+    <Nullable>enable</Nullable>
+    <LangVersion>12</LangVersion>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Reference Eco assemblies for compilation only — they're already loaded on the server at runtime -->
+    <ProjectReference Include="..\Eco.Core\Eco.Core.csproj"         Private="false" ExcludeAssets="runtime" />
+    <ProjectReference Include="..\Eco.Shared\Eco.Shared.csproj"     Private="false" ExcludeAssets="runtime" />
+    <ProjectReference Include="..\Eco.Gameplay\Eco.Gameplay.csproj"  Private="false" ExcludeAssets="runtime" />
+  </ItemGroup>
+  <!-- Remove transitive Eco DLLs from output — the server already has them -->
+  <Target Name="CleanTransitiveDeps" AfterTargets="Build">
+    <ItemGroup>
+      <TransitiveDlls Include="$(OutputPath)Eco.World.dll;$(OutputPath)Eco.WorldGenerator.dll;$(OutputPath)Eco.Simulation.dll;$(OutputPath)Eco.Stats.dll;$(OutputPath)NodeGraphControl.dll" />
+      <TransitivePdbs Include="$(OutputPath)Eco.World.pdb;$(OutputPath)Eco.WorldGenerator.pdb;$(OutputPath)Eco.Simulation.pdb;$(OutputPath)Eco.Stats.pdb;$(OutputPath)NodeGraphControl.pdb" />
+      <TransitiveXmls Include="$(OutputPath)Eco.World.xml;$(OutputPath)Eco.WorldGenerator.xml;$(OutputPath)Eco.Simulation.xml;$(OutputPath)Eco.Stats.xml" />
+    </ItemGroup>
+    <Delete Files="@(TransitiveDlls);@(TransitivePdbs);@(TransitiveXmls)" />
+  </Target>
+</Project>
