@@ -30,22 +30,49 @@ namespace Eco.LagDiagnostics
             user.MsgLocStr("Lag diagnostics data cleared.");
         }
 
-        [ChatSubCommand("LagDiag", "Enable real-time slow operation alerts in chat", "lagwatch", ChatAuthorizationLevel.Admin)]
+        [ChatSubCommand("LagDiag", "Enable periodic slow operation summary in chat (every 60s)", "lagwatch", ChatAuthorizationLevel.Admin)]
         public static void Watch(User user)
         {
             if (SlowOperationTracker.AddWatcher(user))
-                user.MsgLocStr($"Lag watch enabled. You'll see alerts for operations exceeding {SlowOperationTracker.ThresholdMs}ms.");
+            {
+                SlowOperationTracker.StartWatcherTimer();
+                user.MsgLocStr($"Lag watch enabled. You'll get a summary every 60s for operations exceeding {SlowOperationTracker.ThresholdMs}ms.");
+            }
             else
                 user.MsgLocStr("Lag watch is already enabled for you.");
         }
 
-        [ChatSubCommand("LagDiag", "Disable real-time slow operation alerts", "lagunwatch", ChatAuthorizationLevel.Admin)]
+        [ChatSubCommand("LagDiag", "Disable periodic slow operation summary", "lagunwatch", ChatAuthorizationLevel.Admin)]
         public static void Unwatch(User user)
         {
             if (SlowOperationTracker.RemoveWatcher(user))
+            {
+                if (SlowOperationTracker.WatcherCount == 0) SlowOperationTracker.StopWatcherTimer();
                 user.MsgLocStr("Lag watch disabled.");
+            }
             else
                 user.MsgLocStr("Lag watch was not enabled for you.");
+        }
+
+        [ChatSubCommand("LagDiag", "Show detour diagnostics: intercept counts, patch integrity, tiered compilation", "lagdetour", ChatAuthorizationLevel.Admin)]
+        public static void Diag(User user)
+        {
+            user.MsgLocStr(Detour.RpcTimingPatch.GetPatchDiagnostics());
+        }
+
+        [ChatSubCommand("LagDiag", "Re-apply detours if tiered compilation moved the code to a new address", "lagrepatch", ChatAuthorizationLevel.Admin)]
+        public static void Repatch(User user)
+        {
+            if (Detour.RpcTimingPatch.TryRepatchAfterTieredCompilation())
+                user.MsgLocStr($"Re-patched successfully! Total re-patches: {Detour.RpcTimingPatch.RepatchCount}");
+            else
+                user.MsgLocStr("No re-patching needed — detours are current.");
+        }
+
+        [ChatSubCommand("LagDiag", "Dump native code bytes of target RPC methods for debugging detour issues", "lagdump", ChatAuthorizationLevel.Admin)]
+        public static void Dump(User user)
+        {
+            user.MsgLocStr(Detour.RpcTimingPatch.DumpTargetMethods());
         }
 
         [ChatSubCommand("LagDiag", "Inject a fake slow operation to verify logging and alerts work", "lagtest", ChatAuthorizationLevel.Admin)]

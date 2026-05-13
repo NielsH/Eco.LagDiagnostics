@@ -6,11 +6,12 @@ namespace Eco.LagDiagnostics
     using System.IO;
     using System.Linq;
     using System.Text;
+    using System.Threading;
     using Eco.Gameplay.Players;
     using Eco.Shared.Localization;
     using Eco.Shared.Logging;
 
-    record struct SlowOperation(string Category, string Detail, double DurationMs, DateTime TimeUtc, int ThreadId, string? ThreadName);
+    record struct SlowOperation(string Category, string Detail, double DurationMs, DateTime TimeUtc, int ThreadId, string? ThreadName, string? Player);
 
     static class SlowOperationTracker
     {
@@ -45,13 +46,13 @@ namespace Eco.LagDiagnostics
             catch (Exception e) { Log.WriteErrorLineLocStr($"[LagDiag] Failed to create log directory: {e.Message}"); }
         }
 
-        public static void Record(string category, string detail, TimeSpan duration)
+        public static void Record(string category, string detail, TimeSpan duration, string? player = null)
         {
             var ms = duration.TotalMilliseconds;
             if (ms < thresholdMs) return;
 
             var thread = System.Threading.Thread.CurrentThread;
-            var op = new SlowOperation(category, detail, ms, DateTime.UtcNow, thread.ManagedThreadId, thread.Name);
+            var op = new SlowOperation(category, detail, ms, DateTime.UtcNow, thread.ManagedThreadId, thread.Name, player);
 
             recentOps.Enqueue(op);
             while (recentOps.Count > MaxRecentOperations)
@@ -70,7 +71,8 @@ namespace Eco.LagDiagnostics
         {
             var sb = new StringBuilder();
             sb.AppendLine($"=== Lag Diagnostics Report (threshold: {thresholdMs}ms) ===");
-            sb.AppendLine($"Monitoring: RPC (result serialization), GC pauses, ThreadPool health");
+            var rpcMode = Detour.RpcTimingPatch.IsActive ? "native detours" : "polling (serialization only)";
+            sb.AppendLine($"RPC mode: {rpcMode} | Intercepts: {Detour.RpcTimingPatch.RpcInterceptCount} RPC, {Detour.RpcTimingPatch.ViewRpcInterceptCount} ViewRPC | Re-patches: {Detour.RpcTimingPatch.RepatchCount}");
             sb.AppendLine($"Total slow operations tracked: {categoryStats.Values.Sum(c => c.Count)}");
             sb.AppendLine();
 
@@ -89,7 +91,10 @@ namespace Eco.LagDiagnostics
             sb.AppendLine();
             sb.AppendLine("--- Recent slow operations (last 10) ---");
             foreach (var op in recentOps.Reverse().Take(10))
-                sb.AppendLine($"  [{op.TimeUtc:HH:mm:ss.fff}] {op.Category}/{op.Detail} = {op.DurationMs:F3}ms (thread: {op.ThreadName ?? op.ThreadId.ToString()})");
+            {
+                var who = op.Player != null ? $" by {op.Player}" : "";
+                sb.AppendLine($"  [{op.TimeUtc:HH:mm:ss.fff}] {op.Category}/{op.Detail} = {op.DurationMs:F3}ms{who} (thread: {op.ThreadName ?? op.ThreadId.ToString()})");
+            }
 
             return sb.ToString();
         }
@@ -104,14 +109,50 @@ namespace Eco.LagDiagnostics
         public static bool RemoveWatcher(User user)  => watchers.TryRemove(user.Name, out _);
         public static int  WatcherCount              => watchers.Count;
 
+        // Periodic summary for watchers — avoids feedback loop from chat messages triggering RPCs.
+        static volatile int watcherOpsCount;
+        static volatile int watcherOpsPeak;
+        static System.Threading.Timer? watcherTimer;
+
+        /// <summary>Starts the periodic watcher summary timer (60s interval).</summary>
+        public static void StartWatcherTimer()
+        {
+            watcherTimer ??= new System.Threading.Timer(_ => FlushWatcherSummary(), null, 60_000, 60_000);
+        }
+
+        /// <summary>Stops the periodic watcher summary timer.</summary>
+        public static void StopWatcherTimer()
+        {
+            watcherTimer?.Dispose();
+            watcherTimer = null;
+        }
+
+        static void FlushWatcherSummary()
+        {
+            if (watchers.IsEmpty) return;
+            var count = Interlocked.Exchange(ref watcherOpsCount, 0);
+            var peak  = Interlocked.Exchange(ref watcherOpsPeak, 0);
+            if (count == 0) return;
+
+            // Build a top-5 summary from current stats.
+            var top = categoryStats.Values.OrderByDescending(c => c.MaxMs).Take(5).ToList();
+            var topStr = string.Join(", ", top.Select(s => $"{s.Detail}({s.MaxMs:F0}ms)"));
+
+            foreach (var user in watchers.Values)
+            {
+                try { user.MsgLocStr($"[LagDiag] Last 60s: {count} slow ops, peak {peak:F0}ms. Top: {topStr}"); }
+                catch { watchers.TryRemove(user.Name, out _); }
+            }
+        }
+
         static void NotifyWatchers(SlowOperation op)
         {
             if (watchers.IsEmpty) return;
-            foreach (var user in watchers.Values)
-            {
-                try { user.MsgLocStr($"[LagDiag] {op.Category}/{op.Detail} = {op.DurationMs:F3}ms (thread: {op.ThreadName ?? op.ThreadId.ToString()})"); }
-                catch { watchers.TryRemove(user.Name, out _); }
-            }
+            Interlocked.Increment(ref watcherOpsCount);
+            // Track peak — lock-free max update.
+            int currentPeak, newPeak;
+            do { currentPeak = watcherOpsPeak; newPeak = (int)Math.Max(currentPeak, op.DurationMs); }
+            while (currentPeak < newPeak && Interlocked.CompareExchange(ref watcherOpsPeak, newPeak, currentPeak) != currentPeak);
         }
 
         static volatile bool logErrorReported;
@@ -119,7 +160,8 @@ namespace Eco.LagDiagnostics
         static void LogToFile(SlowOperation op)
         {
             if (logFilePath == null) return;
-            var line = $"{op.TimeUtc:yyyy-MM-dd HH:mm:ss.fff} | {op.Category,-20} | {op.Detail,-40} | {op.DurationMs,10:F3}ms | thread={op.ThreadName ?? op.ThreadId.ToString()}\n";
+            var player = op.Player ?? "-";
+            var line = $"{op.TimeUtc:yyyy-MM-dd HH:mm:ss.fff} | {op.Category,-20} | {op.Detail,-40} | {op.DurationMs,10:F3}ms | {player,-20} | thread={op.ThreadName ?? op.ThreadId.ToString()}\n";
             try { lock (logLock) File.AppendAllText(logFilePath, line); }
             catch (Exception e)
             {

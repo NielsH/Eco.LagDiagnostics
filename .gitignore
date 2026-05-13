@@ -2,6 +2,13 @@
 bin/
 obj/
 
+# Claude Code context (development-only)
+CLAUDE.md
+
+# .NET runtime artifacts (from earlier Harmony JIT workaround)
+shared/
+*.tar.gz
+
 # IDE / user-specific
 .vs/
 *.user

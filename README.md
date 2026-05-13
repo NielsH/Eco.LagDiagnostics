@@ -4,14 +4,16 @@ A server-side mod for [Eco](https://play.eco/) that monitors and logs sources of
 
 ## What it monitors
 
+### RPC Execution (Native Detours)
+Intercepts `RPCManager.HandleReceiveRPC` and `ControllerManager.HandleViewRPC` using custom native detours to measure **actual RPC execution time** (not just serialization). Every RPC call is timed from start to finish, including async completions. For ViewRPC calls (which are generic gateways), the inner method name is extracted so you see `ViewRPC:Open` or `ViewRPC:GetInventory` instead of just "ViewRPC". Each logged operation includes the **player name** who triggered it.
+
+Falls back to polling `RPCManager.RPCLogger` if native detours can't be applied (measures serialization time only in that mode).
+
 ### GC Pauses
 Hooks into the .NET runtime's event system to capture every garbage collection pause. GC pauses freeze all managed threads and are the most common cause of periodic lag spikes in .NET game servers. Pauses are categorized by estimated generation (Gen0/Gen1/Gen2), with Gen2 being the most impactful. Large heap sizes (>1 GB) are also flagged.
 
 ### Thread Pool Health
 Every 5 seconds, measures how long a work item waits in the thread pool queue before it actually executes. On a healthy server this is sub-millisecond. Under thread pool starvation (all worker threads busy), scheduling delays can reach hundreds of milliseconds, directly causing player-visible lag. Also detects when pending work items pile up beyond a threshold.
-
-### RPC Serialization
-Enables the server's built-in `RPCManager.RPCLogger` and polls its performance counters every 2 seconds. This captures the time spent serializing RPC results to BSON and sending them back to clients. Note: this measures result serialization only, not the actual RPC method execution time, which is a limitation of the server's built-in performance infrastructure.
 
 ## Installation
 
@@ -36,14 +38,17 @@ Output: `bin/x64/Release/<tfm>/Eco.LagDiagnostics.dll`
 
 All commands require admin privileges.
 
-| Command | Description |
-|---|---|
-| `/lagdiag status` | Show a summary report: top slow operations by max duration, plus the 10 most recent entries. |
-| `/lagdiag threshold <ms>` | Set the minimum duration (in milliseconds) for an operation to be recorded. Default: `50`. Set to `0` to log everything. |
-| `/lagdiag watch` | Subscribe to real-time alerts in chat. You'll see a message for every operation that exceeds the threshold. |
-| `/lagdiag unwatch` | Unsubscribe from real-time alerts. |
-| `/lagdiag clear` | Reset all collected statistics. |
-| `/lagdiag test [ms]` | Inject a synthetic slow operation (default: 200ms) to verify logging and alerts work. |
+| Command | Shortcut | Description |
+|---|---|---|
+| `/lagdiag status` | `/lagstatus` | Show a summary report: top slow operations by max duration, plus the 10 most recent entries with player names. |
+| `/lagdiag threshold <ms>` | `/lagthreshold` | Set the minimum duration (in ms) for an operation to be recorded. Default: `50`. Set to `0` to log everything. |
+| `/lagdiag watch` | `/lagwatch` | Subscribe to periodic lag summaries in chat (every 60 seconds). Shows count, peak, and top-5 operations. |
+| `/lagdiag unwatch` | `/lagunwatch` | Unsubscribe from periodic summaries. |
+| `/lagdiag clear` | `/lagclear` | Reset all collected statistics. |
+| `/lagdiag test [ms]` | `/lagtest` | Inject a synthetic slow operation (default: 200ms) to verify logging and alerts work. |
+| `/lagdiag diag` | `/lagdetour` | Show detour diagnostics: intercept counts, precode analysis, patch integrity, and a dispatch reachability test. |
+| `/lagdiag repatch` | `/lagrepatch` | Re-apply native detours if .NET tiered compilation moved the target code to a new address. Usually automatic. |
+| `/lagdiag dump` | `/lagdump` | Dump the first 32 bytes of native code for each patched method. Useful for debugging detour failures. |
 
 ## Log File
 
@@ -53,12 +58,15 @@ All operations exceeding the threshold are appended to:
 <server>/Mods/LagDiagnostics/slow_operations.log
 ```
 
-Format:
+Format (pipe-delimited, includes player name):
 ```
-2026-05-12 20:30:04.272 | GC                   | Pause (Gen2)                             |   145.230ms | thread=.NET Finalizer
-2026-05-12 20:30:06.100 | ThreadPool           | SchedulingDelay                          |    52.410ms | thread=.NET TP Worker
-2026-05-12 20:30:08.271 | RPC                  | ViewRPC                                  |     0.042ms | thread=.NET TP Worker
+2026-05-13 14:30:04.272 | GC                   | Pause (Gen2)                             |   145.230ms | -                    | thread=.NET Finalizer
+2026-05-13 14:30:06.100 | ThreadPool           | SchedulingDelay                          |    52.410ms | -                    | thread=.NET TP Worker
+2026-05-13 14:30:08.271 | RPC                  | ViewRPC:Open                             |   312.042ms | PlayerName           | thread=.NET TP Worker
+2026-05-13 14:30:08.540 | ViewRPC              | GetInventory                             |    87.100ms | PlayerName           | thread=.NET TP Worker
 ```
+
+The player column shows `-` for non-RPC operations (GC, ThreadPool).
 
 ## Diagnosing Lag Spikes
 
@@ -81,7 +89,17 @@ Wait for the lag spike to occur, then check what was recorded around that time:
 
 - **`ThreadPool/Starvation`:** All worker threads are in use and work items are piling up. The `pending` count shows how many items are waiting. This is a severe condition that causes cascading delays.
 
-- **`RPC/*` entries:** These show the time spent serializing RPC results. If a specific RPC method consistently appears with high times, the serialized payload may be too large.
+- **`RPC/*` entries with player names:** These show the full execution time of RPC calls, including which player triggered them. If a specific player consistently causes slow operations, their client or game state may be the source. If a specific RPC method (e.g., `ViewRPC:Open`) is slow for all players, the server-side handler is the bottleneck.
+
+- **`ViewRPC/*` entries:** These show the inner dispatch time of view-related RPCs, without the outer RPC overhead. Compare with the corresponding `RPC/ViewRPC:*` entry to see how much time is spent in the handler vs. the RPC framework.
+
+## How It Works
+
+### Native Detours
+Since Harmony/MonoMod cannot work on .NET 10 self-contained single-file deployments (the JIT compiler is statically linked), this mod uses a custom native detour system. It writes `mov rax, <addr>; jmp rax` instructions at the start of JIT-compiled method code, redirecting calls to timing wrappers. A trampoline preserves the overwritten prologue bytes (with RIP-relative instruction relocation) so the original method can still be called.
+
+### Tiered Compilation Survival
+.NET's tiered compilation promotes methods from quick-JIT (Tier-0) to optimized (Tier-1) code after they become "hot." This moves the native code to a new address, bypassing our detours. The mod detects this by following the precode JMP chain and automatically re-applies detours at the new Tier-1 address. Monitoring runs for the first 2 minutes after startup.
 
 ## Project Structure
 
@@ -89,20 +107,24 @@ Wait for the lag spike to occur, then check what was recorded around that time:
 Eco.LagDiagnostics/
   LagDiagnosticsPlugin.cs       -- Entry point (IModKitPlugin + IInitializablePlugin)
   LagDiagnosticsCommands.cs     -- /lagdiag chat commands
-  SlowOperationTracker.cs       -- Core: threshold filtering, stats aggregation, file logging, chat alerts
+  SlowOperationTracker.cs       -- Core: threshold filtering, stats aggregation, file logging, periodic watcher summaries
+  Detour/
+    NativeDetour.cs             -- JMP-based method patching, trampolines, RIP-relative relocation
+    X64Decoder.cs               -- x64 instruction length decoder with relocation tracking
+    RpcTimingPatch.cs           -- RPC/ViewRPC wrappers, tiered compilation survival, player name extraction
   Monitors/
     GCMonitor.cs                -- .NET EventListener for GC pause events
     ThreadPoolMonitor.cs        -- Thread pool scheduling delay and starvation detection
-    RpcPollingMonitor.cs        -- Polls RPCManager.RPCLogger performance counters
+    RpcPollingMonitor.cs        -- Polls RPCManager.RPCLogger performance counters (fallback)
 ```
 
 ## Compatibility
 
 - Eco 13.x (server)
-- .NET 8.0+ (including .NET 10 self-contained single-file deployments)
+- .NET 8.0+ (including .NET 10 self-contained single-file deployments on Linux)
 - Linux and Windows
 
-The mod uses only public Eco APIs and .NET runtime event infrastructure. It does not use runtime patching (Harmony/MonoMod), making it compatible with all deployment types including single-file executables where the JIT compiler is statically linked.
+The mod uses custom native detours that work on all deployment types, including single-file executables where the JIT compiler is statically linked (where Harmony/MonoMod cannot function). Falls back gracefully to polling if detours fail for any reason.
 
 ## License
 
